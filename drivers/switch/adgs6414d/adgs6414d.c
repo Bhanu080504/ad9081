@@ -38,7 +38,31 @@
 #include "no_os_alloc.h"
 
 /**
- * SPI write operation.
+ * Compute CRC-8 using polynomial x^8 + x^2 + x + 1 (0x07) with seed 0.
+ * @param data - Pointer to data buffer.
+ * @param len - Length of data in bytes.
+ * @return Computed CRC-8 value.
+ */
+uint8_t adgs6414d_compute_crc8(uint8_t *data, uint8_t len)
+{
+	uint8_t crc = 0x00;
+	uint8_t i, bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (bit = 0; bit < 8; bit++) {
+			if (crc & 0x80)
+				crc = (crc << 1) ^ ADGS6414D_CRC8_POLYNOMIAL;
+			else
+				crc <<= 1;
+		}
+	}
+
+	return crc;
+}
+
+/**
+ * SPI write operation (standard mode without CRC).
  * @param dev - The device structure.
  * @param reg_addr - Register address.
  * @param data - Data to write.
@@ -59,7 +83,29 @@ int adgs6414d_spi_write(struct adgs6414d_dev *dev, uint8_t reg_addr,
 }
 
 /**
- * SPI read operation.
+ * SPI write operation with CRC.
+ * @param dev - The device structure.
+ * @param reg_addr - Register address.
+ * @param data - Data to write.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+int adgs6414d_spi_write_crc(struct adgs6414d_dev *dev, uint8_t reg_addr,
+			    uint8_t data)
+{
+	uint8_t buf[3];
+
+	if (!dev)
+		return -EINVAL;
+
+	buf[0] = ADGS6414D_CMD_WRITE | (reg_addr & 0x7F);
+	buf[1] = data;
+	buf[2] = adgs6414d_compute_crc8(buf, 2);
+
+	return no_os_spi_write_and_read(dev->spi_desc, buf, 3);
+}
+
+/**
+ * SPI read operation (standard mode without CRC).
  * @param dev - The device structure.
  * @param reg_addr - Register address.
  * @param data - Pointer to store read data.
@@ -87,6 +133,126 @@ int adgs6414d_spi_read(struct adgs6414d_dev *dev, uint8_t reg_addr,
 }
 
 /**
+ * SPI read operation with CRC.
+ * @param dev - The device structure.
+ * @param reg_addr - Register address.
+ * @param data - Pointer to store read data.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+int adgs6414d_spi_read_crc(struct adgs6414d_dev *dev, uint8_t reg_addr,
+			   uint8_t *data)
+{
+	uint8_t buf[3];
+	uint8_t expected_crc;
+	int ret;
+
+	if (!dev || !data)
+		return -EINVAL;
+
+	buf[0] = ADGS6414D_CMD_READ | (reg_addr & 0x7F);
+	buf[1] = 0x00;
+	buf[2] = 0x00;
+
+	ret = no_os_spi_write_and_read(dev->spi_desc, buf, 3);
+	if (ret)
+		return ret;
+
+	expected_crc = adgs6414d_compute_crc8(&buf[1], 1);
+
+	if (buf[2] != expected_crc)
+		return -EIO;
+
+	*data = buf[1];
+
+	return 0;
+}
+
+/**
+ * Update the error configuration register.
+ * @param dev - The device structure.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+static int adgs6414d_update_err_config(struct adgs6414d_dev *dev)
+{
+	if (dev->crc_en)
+		return adgs6414d_spi_write_crc(dev, ADGS6414D_REG_ERR_CONFIG,
+					       dev->err_config);
+	else
+		return adgs6414d_spi_write(dev, ADGS6414D_REG_ERR_CONFIG,
+					   dev->err_config);
+}
+
+/**
+ * Enable or disable CRC error detection.
+ * @param dev - The device structure.
+ * @param enable - true to enable, false to disable.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+int adgs6414d_crc_enable(struct adgs6414d_dev *dev, bool enable)
+{
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+
+	if (enable)
+		dev->err_config |= ADGS6414D_ERR_CFG_CRC_EN;
+	else
+		dev->err_config &= ~ADGS6414D_ERR_CFG_CRC_EN;
+
+	ret = adgs6414d_update_err_config(dev);
+	if (ret)
+		return ret;
+
+	dev->crc_en = enable;
+
+	return 0;
+}
+
+/**
+ * Read the error flags register.
+ * @param dev - The device structure.
+ * @param flags - Pointer to store error flags.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+int adgs6414d_get_err_flags(struct adgs6414d_dev *dev, uint8_t *flags)
+{
+	if (!dev || !flags)
+		return -EINVAL;
+
+	if (dev->crc_en)
+		return adgs6414d_spi_read_crc(dev, ADGS6414D_REG_ERR_FLAGS, flags);
+	else
+		return adgs6414d_spi_read(dev, ADGS6414D_REG_ERR_FLAGS, flags);
+}
+
+/**
+ * Clear the error flags register.
+ * Sends special command 0x6CA9 to clear all error flags.
+ * @param dev - The device structure.
+ * @return 0 in case of success, negative error code otherwise.
+ */
+int adgs6414d_clear_err_flags(struct adgs6414d_dev *dev)
+{
+	uint8_t buf_crc[3];
+	uint8_t buf[2];
+
+	if (!dev)
+		return -EINVAL;
+
+	if (dev->crc_en) {
+		buf_crc[0] = ADGS6414D_ERR_CLR_CMD_MSB;
+		buf_crc[1] = ADGS6414D_ERR_CLR_CMD_LSB;
+		buf_crc[2] = adgs6414d_compute_crc8(buf_crc, 2);
+		return no_os_spi_write_and_read(dev->spi_desc, buf_crc, 3);
+	}
+
+	buf[0] = ADGS6414D_ERR_CLR_CMD_MSB;
+	buf[1] = ADGS6414D_ERR_CLR_CMD_LSB;
+	return no_os_spi_write_and_read(dev->spi_desc, buf, 2);
+}
+
+/**
  * Perform software reset.
  * @param dev - The device structure.
  * @return 0 in case of success, negative error code otherwise.
@@ -98,17 +264,31 @@ int adgs6414d_soft_reset(struct adgs6414d_dev *dev)
 	if (!dev)
 		return -EINVAL;
 
-	ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SOFT_RESETB,
-				  ADGS6414D_SOFT_RESET_VAL1);
-	if (ret)
-		return ret;
+	if (dev->crc_en) {
+		ret = adgs6414d_spi_write_crc(dev, ADGS6414D_REG_SOFT_RESETB,
+					      ADGS6414D_SOFT_RESET_VAL1);
+		if (ret)
+			return ret;
 
-	ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SOFT_RESETB,
-				  ADGS6414D_SOFT_RESET_VAL2);
-	if (ret)
-		return ret;
+		ret = adgs6414d_spi_write_crc(dev, ADGS6414D_REG_SOFT_RESETB,
+					      ADGS6414D_SOFT_RESET_VAL2);
+		if (ret)
+			return ret;
+	} else {
+		ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SOFT_RESETB,
+					  ADGS6414D_SOFT_RESET_VAL1);
+		if (ret)
+			return ret;
+
+		ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SOFT_RESETB,
+					  ADGS6414D_SOFT_RESET_VAL2);
+		if (ret)
+			return ret;
+	}
 
 	dev->switch_state = 0x00;
+	dev->crc_en = false;
+	dev->err_config = ADGS6414D_ERR_CFG_DEFAULT;
 
 	return 0;
 }
@@ -136,7 +316,11 @@ int adgs6414d_set_switch(struct adgs6414d_dev *dev, uint8_t channel, bool state)
 	else
 		new_state = dev->switch_state & ~(1 << channel);
 
-	ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SW_DATA, new_state);
+	if (dev->crc_en)
+		ret = adgs6414d_spi_write_crc(dev, ADGS6414D_REG_SW_DATA, new_state);
+	else
+		ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SW_DATA, new_state);
+
 	if (ret)
 		return ret;
 
@@ -179,7 +363,11 @@ int adgs6414d_set_switches(struct adgs6414d_dev *dev, uint8_t mask)
 	if (!dev)
 		return -EINVAL;
 
-	ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SW_DATA, mask);
+	if (dev->crc_en)
+		ret = adgs6414d_spi_write_crc(dev, ADGS6414D_REG_SW_DATA, mask);
+	else
+		ret = adgs6414d_spi_write(dev, ADGS6414D_REG_SW_DATA, mask);
+
 	if (ret)
 		return ret;
 
@@ -199,16 +387,15 @@ int adgs6414d_get_switches(struct adgs6414d_dev *dev, uint8_t *mask)
 	if (!dev || !mask)
 		return -EINVAL;
 
-	*mask = dev->switch_state;
 
-	return 0;
+	return adgs6414d_spi_read(dev, ADGS6414D_REG_SW_DATA, mask);
 }
 
 /**
  * Initialize the device.
  * @param device - The device structure.
  * @param init_param - The structure that contains the device initial
- * 		       parameters.
+ *                     parameters.
  * @return 0 in case of success, negative error code otherwise.
  */
 int adgs6414d_init(struct adgs6414d_dev **device,
@@ -228,7 +415,33 @@ int adgs6414d_init(struct adgs6414d_dev **device,
 	if (ret)
 		goto error_spi;
 
+	dev->crc_en = false;
+	dev->err_config = ADGS6414D_ERR_CFG_DEFAULT;
 	dev->switch_state = init_param->initial_state;
+
+	if (init_param->sclk_err_en)
+		dev->err_config |= ADGS6414D_ERR_CFG_SCLK_EN;
+	else
+		dev->err_config &= ~ADGS6414D_ERR_CFG_SCLK_EN;
+
+	if (init_param->rw_err_en)
+		dev->err_config |= ADGS6414D_ERR_CFG_RW_EN;
+	else
+		dev->err_config &= ~ADGS6414D_ERR_CFG_RW_EN;
+
+	ret = adgs6414d_update_err_config(dev);
+	if (ret)
+		goto error_config;
+
+	if (init_param->crc_en) {
+		ret = adgs6414d_crc_enable(dev, true);
+		if (ret)
+			goto error_config;
+	}
+
+	ret = adgs6414d_clear_err_flags(dev);
+	if (ret)
+		goto error_config;
 
 	ret = adgs6414d_set_switches(dev, init_param->initial_state);
 	if (ret)
