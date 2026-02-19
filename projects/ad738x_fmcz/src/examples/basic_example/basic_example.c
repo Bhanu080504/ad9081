@@ -81,7 +81,7 @@ int basic_example_main()
 			pr_info("ADC sample %lu: %hd %hd\r\n", i, ch0, ch1);
 		}
 #else
-		for (i = 0; i < 400; i++) {
+		for (i = 0; i < 400; i+=AD738X_NUM_CHANNELS) {
 			for (j = 0; j < AD738X_NUM_CHANNELS; j++) {
 				pr_info("CH%d: %d\t", j, buf[i+j]);
 			}
