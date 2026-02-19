@@ -644,7 +644,6 @@ int32_t spi_engine_init(struct no_os_spi_desc **desc,
 
 	eng_desc->offload_config = OFFLOAD_DISABLED;
 	eng_desc->spi_engine_baseaddr = spi_engine_init->spi_engine_baseaddr;
-	eng_desc->type = spi_engine_init->type;
 	eng_desc->cs_delay = spi_engine_init->cs_delay;
 	eng_desc->ref_clk_hz = spi_engine_init->ref_clk_hz;
 	eng_desc->clk_div =  eng_desc->ref_clk_hz /
